@@ -340,12 +340,11 @@ class MainActivity : AppCompatActivity() {
             object : OnBackPressedCallback(true) {
 
                 override fun handleOnBackPressed() {
-                    if (webView.canGoBack()) {
-                        webView.goBack()
-                    } else {
-                        moveTaskToBack(true)
-                    }
-                }
+    webView.evaluateJavascript(
+        "window.dispatchEvent(new Event('float-native-back'));",
+        null
+    )
+}
             }
         )
 
