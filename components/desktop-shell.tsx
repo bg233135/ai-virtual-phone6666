@@ -1059,6 +1059,17 @@ export function DesktopShell({ initialThemeProfile, initialThemeAssets }: Deskto
   const [glassPaintPass, setGlassPaintPass] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [activeApp, setActiveApp] = useState<DesktopIconId | null>(null);
+  useEffect(() => {
+  const handleNativeBack = () => {
+    setActiveApp(null);
+  };
+
+  window.addEventListener("float-native-back", handleNativeBack);
+
+  return () => {
+    window.removeEventListener("float-native-back", handleNativeBack);
+  };
+}, []);
   const [customApps, setCustomApps] = useState<InstalledCustomApp[]>([]);
   // 自定义 APP 桌面图标样式偏好（global = 忽略上传图标走全局效果）
   const [customAppIconStyles, setCustomAppIconStyles] = useState<Record<string, CustomAppIconStyle>>({});
