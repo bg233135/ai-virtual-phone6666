@@ -31,14 +31,24 @@ export function WorldBookManager({ isActive = true }: { isActive?: boolean } = {
 
     const { setSubpageTitle, setOverrideBack, setSubpageRightAction } = useContext(SettingsContext);
 
-    // Initial load
+    // Initial load + sync when worldbooks are updated externally (e.g. from QA workshop tools)
     useEffect(() => {
-        const loaded = loadWorldBooks();
-        if (loaded.length > 0) {
+        const syncBooks = () => {
+            const loaded = loadWorldBooks();
             setBooks(loaded);
-            setActiveBookId(loaded[0]?.id || "");
-        }
+            setActiveBookId(prev => {
+                if (prev && loaded.some(b => b.id === prev)) return prev;
+                return loaded[0]?.id || "";
+            });
+            setViewMode(prevMode => {
+                if (prevMode === "detail" && loaded.length === 0) return "list";
+                return prevMode;
+            });
+        };
+        syncBooks();
         setIsLoaded(true);
+        window.addEventListener("settings-worldbooks-updated", syncBooks);
+        return () => window.removeEventListener("settings-worldbooks-updated", syncBooks);
     }, []);
 
     const persist = useCallback((newBooks: WorldBookConfig[]) => {

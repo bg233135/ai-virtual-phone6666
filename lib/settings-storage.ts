@@ -417,6 +417,7 @@ export function loadWorldBooks(): WorldBookConfig[] {
 export function saveWorldBooks(books: WorldBookConfig[]): void {
     if (typeof window === "undefined") return;
     writeWorldBooksCache(books);
+    window.dispatchEvent(new CustomEvent("settings-worldbooks-updated"));
 }
 
 export function createWorldBook(name: string): WorldBookConfig {
