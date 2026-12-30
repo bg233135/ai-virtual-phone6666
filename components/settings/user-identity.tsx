@@ -11,6 +11,7 @@ export type UserIdentity = {
     id: string;
     name: string;
     avatarUrl?: string;
+    avatarRevision?: string;
     bio: string;
     gender: string;
     age: string;
@@ -112,8 +113,29 @@ export function UserIdentitySettings() {
         return () => setSubpageRightAction("identity", null);
     }, [addIdentity, setSubpageRightAction]);
 
-    const updateIdentity = (id: string, updates: Partial<UserIdentity>) => {
-        setIdentities(identities.map(i => i.id === id ? { ...i, ...updates } : i));
+    const updateIdentity = (
+        id: string,
+        updates: Partial<UserIdentity>
+    ) => {
+        setIdentities(identities.map(i => {
+            if (i.id !== id) return i;
+
+            const changed =
+                Object.prototype.hasOwnProperty.call(
+                    updates, "avatarUrl"
+                ) &&
+                (updates.avatarUrl || "") !==
+                (i.avatarUrl || "");
+
+            return {
+                ...i,
+                ...updates,
+                ...(changed ? {
+                    avatarRevision:
+                        `${Date.now()}-${Math.random().toString(36).slice(2)}`
+                } : {})
+            };
+        }));
     };
 
     const removeIdentity = (id: string) => {
