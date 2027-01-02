@@ -15,6 +15,7 @@ import {
     loadChatAppSettings,
     getMaxToolRounds,
     loadChatSessions,
+    loadChatMessages,
     saveChatSessions,
     getLatestCharacterStateValues,
     normalizeVisionImagePromptLimit,
@@ -2561,6 +2562,93 @@ async function generateChatCompletionCore(
     bailoutRef: ReplyBailoutRef,
 ): Promise<ChatCompletionResult> {
     const { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled } = await buildChatPromptMessages(session, history, options);
+
+    const avatarIdentity = userIdentity as (
+        typeof userIdentity & { avatarRevision?: string }
+    );
+
+    const avatarRevision = avatarIdentity?.avatarRevision;
+
+    const avatarSeenKey = userIdentity
+        ? `avatar_seen_v1:${character.id}:${userIdentity.id}`
+        : "";
+
+    let notifyAvatar = false;
+
+    const privateChat = !session.isGroup &&
+        (options?.appId ?? "chat") === "chat";
+
+    if (
+        privateChat &&
+        typeof window !== "undefined" &&
+        avatarRevision &&
+        avatarSeenKey
+    ) {
+        try {
+            notifyAvatar =
+                localStorage.getItem(avatarSeenKey) !==
+                avatarRevision;
+        } catch {}
+    }
+
+    const markAvatarSeen = (result: ChatCompletionResult) => {
+        if (
+            !notifyAvatar ||
+            !avatarRevision ||
+            options?.signal?.aborted
+        ) return;
+
+        if (!result.parts.some(p => p.text?.trim())) return;
+
+        try {
+            localStorage.setItem(
+                avatarSeenKey,
+                avatarRevision
+            );
+        } catch {}
+    };
+
+    if (privateChat) {
+        const photoIds = loadChatMessages(session.id, 100)
+            .filter(m =>
+                m.role === "user" &&
+                !!m.mediaUrl &&
+                (
+                    m.mediaType === "image" ||
+                    (
+                        m.mediaType === "media_file" &&
+                        m.mediaData?.fileType === "image"
+                    )
+                )
+            )
+            .slice(-5)
+            .map(m => m.id);
+
+        const notes: string[] = [];
+
+        if (
+            photoIds.length &&
+            config.enableImageRecognition === true
+        ) {
+            notes.push(
+                `你可以自主决定是否将用户在当前私聊中发送过的照片设为自己的头像。如果你确实看过并喜欢其中一张，可输出 [换头像]消息ID[/换头像]，最新候选（由旧到新）：${JSON.stringify(photoIds)}。不确定对应哪张照片时不要执行。不要编造ID或URL，也不必为了使用功能而换头像。`
+            );
+        }
+
+        if (notifyAvatar) {
+            notes.push(
+                "你刚发现当前用户身份的头像发生了变化。你可以依照人设自然回应，也可以不提。你尚未看到新头像的具体内容，不要编造其外观。"
+            );
+        }
+
+        if (notes.length) {
+            llmMessages.unshift({
+                role: "system",
+                content: notes.join("\n")
+            });
+        }
+    }
+
     const requestAppTags = mergeAppTags(options?.appTags, options?.promptProfile?.appTags, options?.appId ?? "chat");
 
     // 追问有自己的排期时兜底（followup:key），这里只为普通回复生成挂单。
@@ -2608,7 +2696,7 @@ async function generateChatCompletionCore(
     }
 
     if (toolsEnabled && nativeToolProtocolForConfig(config) && getEnabledTools(options?.appId ?? "chat").length > 0) {
-        return generateNativeChatCompletion({
+        const result = await generateNativeChatCompletion({
             session,
             llmMessages,
             character,
@@ -2620,6 +2708,8 @@ async function generateChatCompletionCore(
             callbacks,
             bailoutRef,
         });
+        markAvatarSeen(result);
+        return result;
     }
 
     // ── Tool calling loop with real-time callbacks ──
@@ -2899,6 +2989,23 @@ async function generateChatCompletionCore(
                     }
                     // 剔除预设配置的文本片段（<思考结束> 等残留标签）
                     finalOutput = stripPresetTexts(finalOutput, preset);
+
+                    const finalActions = parseActionTags(finalOutput);
+
+                    if (finalActions.actions.length) {
+                        throwIfAborted(options?.signal);
+                        dispatchActions(
+                            finalActions.actions,
+                            actionContext
+                        ).catch(err =>
+                            console.warn(
+                                "[ChatEngine] Action dispatch failed:",
+                                err
+                            )
+                        );
+                    }
+
+                    finalOutput = finalActions.cleanText;
                     await callbacks?.onTextPart?.(finalOutput);
                     parts.push({ text: finalOutput });
                     if (bailoutRef.shortcutHandles.length > 0) bailoutRef.shortcutCompleted = true;
@@ -2923,7 +3030,9 @@ async function generateChatCompletionCore(
         }
     })();
 
-    return { parts };
+    const result = { parts };
+    markAvatarSeen(result);
+    return result;
 }
 
 /**

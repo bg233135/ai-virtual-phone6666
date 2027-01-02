@@ -1,6 +1,12 @@
 import { buildProviderRequest, parseProviderResponse } from "./llm-provider-adapter";
-import { loadApiConfigs } from "./settings-storage";
-import type { ApiConfig } from "./settings-types";
+import {
+    loadApiConfigs,
+    loadWorldBooks,
+    saveWorldBooks,
+    createWorldBook,
+    ensureSettingsStorageHydrated,
+} from "./settings-storage";
+import type { ApiConfig, WorldBookConfig, WorldBookEntry } from "./settings-types";
 import type { ToolCall } from "./tool-executor";
 import { getQaErrorEntries } from "./qa-error-log";
 import { getDebugPromptSnapshot } from "./debug-store";
@@ -977,6 +983,423 @@ const GITHUB_WRITE_TOOLS: QaTool[] = [
     githubIssueUpdateTool,
 ];
 
+// ── 世界书管理工具 ──────────────────────────────────
+
+const WORLDBOOK_ENTRY_PROPERTIES: Record<string, unknown> = {
+    comment: { type: "string", description: "条目备注/标题" },
+    key: { type: "string", description: "触发关键字（多个用英文逗号分隔）" },
+    content: { type: "string", description: "设定内容" },
+    constant: { type: "boolean", description: "是否常驻激活（默认 false）" },
+    use_regex: { type: "boolean", description: "是否使用正则匹配（默认 false）" },
+    disable: { type: "boolean", description: "是否禁用（默认 false）" },
+    position: { type: "number", description: "注入位置：0=角色设定前，1=角色设定后，4=按深度插入（默认 4）" },
+    depth: { type: "number", description: "注入深度（position=4 时生效，默认 4）" },
+    insertion_order: { type: "number", description: "权重优先级（默认 50）" },
+    role: { type: "number", description: "消息角色：0=System，1=User，2=Assistant（默认 0）" },
+    useProbability: { type: "boolean", description: "是否启用触发概率（默认 false）" },
+    probability: { type: "number", description: "触发概率 0-100（默认 100）" },
+};
+
+function makeWorldBookEntryUid(index: number): string {
+    return `wb-entry-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function normalizeWorldBookPosition(value: unknown, fallback: WorldBookEntry["position"] = 4): WorldBookEntry["position"] {
+    if (typeof value === "number" && Number.isFinite(value)) return Math.trunc(value);
+    if (typeof value === "string") {
+        const trimmed = value.trim();
+        if (/^-?\d+$/.test(trimmed)) return Number(trimmed);
+        if (
+            trimmed === "before_char" ||
+            trimmed === "after_char" ||
+            trimmed === "before_em" ||
+            trimmed === "after_em" ||
+            trimmed === "before_an" ||
+            trimmed === "after_an"
+        ) {
+            return trimmed;
+        }
+    }
+    return fallback;
+}
+
+function buildNewWorldBookEntry(raw: Record<string, unknown>, index: number): WorldBookEntry {
+    const position = normalizeWorldBookPosition(raw.position, 4);
+    const depth = typeof raw.depth === "number" && Number.isFinite(raw.depth) ? Math.max(0, Math.trunc(raw.depth)) : 4;
+    const probability = typeof raw.probability === "number" && Number.isFinite(raw.probability)
+        ? Math.max(0, Math.min(100, Math.trunc(raw.probability)))
+        : 100;
+    const role = typeof raw.role === "number" && Number.isFinite(raw.role) ? Math.trunc(raw.role) : 0;
+    const insertionOrder = typeof raw.insertion_order === "number" && Number.isFinite(raw.insertion_order)
+        ? Math.trunc(raw.insertion_order)
+        : 50;
+    return {
+        uid: makeWorldBookEntryUid(index),
+        comment: typeof raw.comment === "string" ? raw.comment : "",
+        key: typeof raw.key === "string" ? raw.key : "",
+        content: typeof raw.content === "string" ? raw.content : "",
+        use_regex: raw.use_regex === true,
+        disable: raw.disable === true,
+        constant: raw.constant === true,
+        position,
+        depth,
+        probability,
+        useProbability: raw.useProbability === true,
+        role,
+        insertion_order: insertionOrder,
+    };
+}
+
+function applyWorldBookEntryPatch(existing: WorldBookEntry, patch: Record<string, unknown>): WorldBookEntry {
+    return {
+        ...existing,
+        comment: typeof patch.comment === "string" ? patch.comment : existing.comment,
+        key: typeof patch.key === "string" ? patch.key : existing.key,
+        content: typeof patch.content === "string" ? patch.content : existing.content,
+        constant: typeof patch.constant === "boolean" ? patch.constant : existing.constant,
+        use_regex: typeof patch.use_regex === "boolean" ? patch.use_regex : existing.use_regex,
+        disable: typeof patch.disable === "boolean" ? patch.disable : existing.disable,
+        position: patch.position !== undefined ? normalizeWorldBookPosition(patch.position, existing.position) : existing.position,
+        depth: typeof patch.depth === "number" && Number.isFinite(patch.depth) ? Math.max(0, Math.trunc(patch.depth)) : existing.depth,
+        insertion_order: typeof patch.insertion_order === "number" && Number.isFinite(patch.insertion_order)
+            ? Math.trunc(patch.insertion_order)
+            : existing.insertion_order,
+        role: typeof patch.role === "number" && Number.isFinite(patch.role) ? Math.trunc(patch.role) : existing.role,
+        useProbability: typeof patch.useProbability === "boolean" ? patch.useProbability : existing.useProbability,
+        probability: typeof patch.probability === "number" && Number.isFinite(patch.probability)
+            ? Math.max(0, Math.min(100, Math.trunc(patch.probability)))
+            : existing.probability,
+    };
+}
+
+function formatWorldBookPositionLabel(position: WorldBookEntry["position"]): string {
+    if (position === 0 || position === "before_char") return "角色设定前(0)";
+    if (position === 1 || position === "after_char") return "角色设定后(1)";
+    if (position === 4) return "按深度插入(4)";
+    return String(position);
+}
+
+function formatWorldBookEntryDetail(entry: WorldBookEntry, index: number): string {
+    const flags = [
+        entry.disable ? "已禁用" : "已启用",
+        entry.constant ? "常驻" : entry.use_regex ? "正则" : "关键词",
+        formatWorldBookPositionLabel(entry.position),
+        entry.position === 4 ? `深度:${entry.depth ?? 0}` : "",
+        `权重:${entry.insertion_order}`,
+        `角色:${entry.role === 1 ? "User" : entry.role === 2 ? "Assistant" : "System"}`,
+        entry.useProbability ? `概率:${entry.probability ?? 100}%` : "",
+    ].filter(Boolean).join(" · ");
+    return [
+        `${index + 1}. [${entry.uid}] ${entry.comment || "(未命名条目)"}`,
+        `   状态：${flags}`,
+        `   关键词：${entry.key || "(无)"}`,
+        `   内容：${entry.content || "(空)"}`,
+    ].join("\n");
+}
+
+function paginateWorldBookOutput(doc: string, pageArg: unknown, head: string): string {
+    const pageSize = getQaPageChars();
+    const pages = Math.max(1, Math.ceil(doc.length / pageSize));
+    const page = Math.min(pages, Math.max(1, typeof pageArg === "number" ? Math.floor(pageArg) : 1));
+    const slice = doc.slice((page - 1) * pageSize, page * pageSize);
+    return `【${head} 第 ${page}/${pages} 页】${pages > 1 ? "（还有内容，用 page 参数翻页）" : ""}\n${slice}`;
+}
+
+function resolveTargetWorldBook(
+    books: WorldBookConfig[],
+    idArg: unknown,
+    nameArg: unknown,
+): { book: WorldBookConfig; index: number } | { error: string } {
+    const id = typeof idArg === "string" ? idArg.trim() : "";
+    const name = typeof nameArg === "string" ? nameArg.trim() : "";
+    if (!id && !name) return { error: "请提供目标世界书的 id 或 name（可先用「查询世界书」确认）。" };
+
+    if (id) {
+        const idx = books.findIndex((b) => b.id === id);
+        if (idx >= 0) return { book: books[idx], index: idx };
+        return { error: `没有找到 id 为「${id}」的世界书。可用「查询世界书」核对列表。` };
+    }
+
+    const norm = (v: string) => v.trim().toLowerCase();
+    const target = norm(name);
+    const exactMatches = books
+        .map((book, index) => ({ book, index }))
+        .filter((item) => norm(item.book.name) === target);
+    if (exactMatches.length === 1) return exactMatches[0];
+    if (exactMatches.length > 1) {
+        return { error: `存在多个名为「${name}」的世界书，请改用 id 指定：${exactMatches.map((m) => `${m.book.name}(${m.book.id})`).join("、")}` };
+    }
+
+    const fuzzyMatches = books
+        .map((book, index) => ({ book, index }))
+        .filter((item) => norm(item.book.name).includes(target));
+    if (fuzzyMatches.length === 1) return fuzzyMatches[0];
+    if (fuzzyMatches.length > 1) {
+        return { error: `匹配到多本包含「${name}」的世界书，请指定更准确的名称或 id：${fuzzyMatches.map((m) => `${m.book.name}(${m.book.id})`).join("、")}` };
+    }
+    return { error: `没有找到名为「${name}」的世界书。可用「查询世界书」核对列表。` };
+}
+
+const worldbookQueryTool: QaTool = {
+    name: "查询世界书",
+    nativeName: "query_worldbooks",
+    parameters: {
+        type: "object",
+        properties: {
+            id: { type: "string", description: "可选：按世界书 id 精确查询完整详情" },
+            name: { type: "string", description: "可选：按世界书名称查询完整详情（不填且无 id/keyword 时列出全部世界书摘要）" },
+            keyword: { type: "string", description: "可选：按关键词检索世界书名称、简介或条目内容/触发词/备注" },
+            page: { type: "number", description: "可选：内容较长时分页查看，默认第 1 页" },
+        },
+    },
+    description:
+        "查询本机世界书列表或某本世界书的完整条目详情（含 id、名称、简介、每条目的 uid/备注/触发词/内容/位置/深度/常驻/启用状态等）。新建或编辑世界书前可先查询确认现状。",
+    schemaLines: [
+        "  参数：",
+        "    · id / name (可选) — 查看指定世界书的完整条目；均不填则列出全部世界书摘要",
+        "    · keyword (可选) — 按关键词搜索世界书及条目",
+        "    · page (可选) — 内容较长时分页查看，默认第 1 页",
+        '  调用：[执行动作:查询世界书({})] 或 [执行动作:查询世界书({"name":"现代都市"})]',
+    ],
+    async run(args) {
+        await ensureSettingsStorageHydrated();
+        const books = loadWorldBooks();
+        if (books.length === 0) return "本机当前没有任何世界书。可用「新建世界书」创建。";
+
+        const id = typeof args.id === "string" ? args.id.trim() : "";
+        const name = typeof args.name === "string" ? args.name.trim() : "";
+        const keyword = typeof args.keyword === "string" ? args.keyword.trim() : "";
+
+        if (id || name) {
+            const resolved = resolveTargetWorldBook(books, id, name);
+            if ("error" in resolved) return resolved.error;
+            const { book } = resolved;
+            const lines = [
+                `ID：${book.id}`,
+                `名称：${book.name}`,
+                `简介：${book.description || "（无）"}`,
+                `条目数：${book.entries.length}`,
+                "",
+                book.entries.length === 0
+                    ? "（暂无条目）"
+                    : book.entries.map((entry, idx) => formatWorldBookEntryDetail(entry, idx)).join("\n\n"),
+            ];
+            return paginateWorldBookOutput(lines.join("\n"), args.page, `世界书「${book.name}」`);
+        }
+
+        if (keyword) {
+            const lower = keyword.toLowerCase();
+            const blocks: string[] = [];
+            for (const book of books) {
+                const bookMatched =
+                    book.name.toLowerCase().includes(lower) ||
+                    (book.description || "").toLowerCase().includes(lower);
+                const matchedEntries = book.entries
+                    .map((entry, idx) => ({ entry, idx }))
+                    .filter(({ entry }) =>
+                        entry.comment.toLowerCase().includes(lower) ||
+                        entry.key.toLowerCase().includes(lower) ||
+                        entry.content.toLowerCase().includes(lower),
+                    );
+                if (!bookMatched && matchedEntries.length === 0) continue;
+                const entrySummary = matchedEntries.length > 0
+                    ? matchedEntries.map(({ entry, idx }) => formatWorldBookEntryDetail(entry, idx)).join("\n\n")
+                    : `（世界书名称/简介命中，共 ${book.entries.length} 个条目，可用 id="${book.id}" 查看全部条目）`;
+                blocks.push([
+                    `【${book.name}】（id: ${book.id}，共 ${book.entries.length} 条）`,
+                    `简介：${book.description || "（无）"}`,
+                    entrySummary,
+                ].join("\n"));
+            }
+            if (blocks.length === 0) return `没有找到包含「${keyword}」的世界书或条目。`;
+            return paginateWorldBookOutput(blocks.join("\n\n---\n\n"), args.page, `世界书检索「${keyword}」`);
+        }
+
+        const listLines = books.map((book, idx) => {
+            const enabledCount = book.entries.filter((e) => !e.disable).length;
+            return `${idx + 1}. ${book.name}（id: ${book.id}｜条目 ${book.entries.length}，启用 ${enabledCount}）${book.description ? `\n   简介：${book.description}` : ""}`;
+        });
+        listLines.push("", "提示：传 name 或 id 可查看某本世界书的全部条目详情与 uid。");
+        return paginateWorldBookOutput(listLines.join("\n"), args.page, `本机世界书清单（共 ${books.length} 本）`);
+    },
+};
+
+const worldbookCreateTool: QaTool = {
+    name: "新建世界书",
+    nativeName: "create_worldbook",
+    parameters: {
+        type: "object",
+        properties: {
+            name: { type: "string", description: "世界书名称（必填）" },
+            description: { type: "string", description: "可选：世界书简介描述" },
+            entries: {
+                type: "array",
+                description: "可选：创建时一并写入的初始条目列表",
+                items: { type: "object", properties: WORLDBOOK_ENTRY_PROPERTIES },
+            },
+        },
+        required: ["name"],
+    },
+    description: "在本机新建一本世界书（支持同时写入初始条目），自动持久化并刷新设置页面。",
+    schemaLines: [
+        "  参数：",
+        "    · name (必填) — 世界书名称",
+        "    · description (可选) — 简介描述",
+        "    · entries (可选) — 初始条目数组（comment/key/content/constant/use_regex/disable/position/depth/insertion_order/role/useProbability/probability）",
+        '  调用：[执行动作:新建世界书({"name":"现代都市设定","description":"城市背景与势力","entries":[{"comment":"城市概览","key":"新海市","content":"…"}]})]',
+    ],
+    async run(args) {
+        const name = typeof args.name === "string" ? args.name.trim() : "";
+        if (!name) return "缺少 name（世界书名称）。";
+
+        await ensureSettingsStorageHydrated();
+        const existing = loadWorldBooks();
+        const book = createWorldBook(name);
+        if (typeof args.description === "string") book.description = args.description.trim();
+        if (Array.isArray(args.entries)) {
+            book.entries = args.entries
+                .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
+                .map((item, idx) => buildNewWorldBookEntry(item, idx));
+        }
+        saveWorldBooks([book, ...existing]);
+
+        const entryInfo = book.entries.length > 0
+            ? `已写入 ${book.entries.length} 个条目（uid：${book.entries.map((e) => e.uid).join("、")}）。`
+            : "当前暂无条目，后续可用「编辑世界书」添加条目。";
+        return `✓ 已新建世界书「${book.name}」（id: ${book.id}）。${entryInfo}可在「设置 → 世界书」中查看。`;
+    },
+};
+
+const worldbookEditTool: QaTool = {
+    name: "编辑世界书",
+    nativeName: "edit_worldbook",
+    parameters: {
+        type: "object",
+        properties: {
+            id: { type: "string", description: "目标世界书 id（优先使用，与 name 二选一）" },
+            name: { type: "string", description: "目标世界书名称（未传 id 时按名称定位）" },
+            newName: { type: "string", description: "可选：修改世界书名称" },
+            description: { type: "string", description: "可选：修改世界书简介描述" },
+            addEntries: {
+                type: "array",
+                description: "可选：追加的新条目列表",
+                items: { type: "object", properties: WORLDBOOK_ENTRY_PROPERTIES },
+            },
+            updateEntries: {
+                type: "array",
+                description: "可选：按 uid 修改已有条目（只更新传入的字段）",
+                items: {
+                    type: "object",
+                    properties: {
+                        uid: { type: "string", description: "目标条目的 uid（必填）" },
+                        ...WORLDBOOK_ENTRY_PROPERTIES,
+                    },
+                    required: ["uid"],
+                },
+            },
+            removeEntryUids: {
+                type: "array",
+                description: "可选：要删除的条目 uid 列表",
+                items: { type: "string" },
+            },
+        },
+    },
+    description:
+        "编辑本机已有世界书：可修改名称/简介，以及新增、按 uid 修改或删除条目。修改前建议先用「查询世界书」确认 id 和条目 uid。保存后自动持久化并刷新设置页面。",
+    schemaLines: [
+        "  参数：",
+        "    · id / name — 定位要编辑的世界书（二选一，优先 id）",
+        "    · newName / description (可选) — 修改名称或简介",
+        "    · addEntries (可选) — 追加条目数组",
+        "    · updateEntries (可选) — 按 uid 更新条目（只改传入字段）",
+        "    · removeEntryUids (可选) — 要删除的条目 uid 数组",
+        '  调用：[执行动作:编辑世界书({"name":"现代都市设定","addEntries":[{"comment":"主角住所","key":"公寓","content":"…"}]})]',
+    ],
+    async run(args) {
+        await ensureSettingsStorageHydrated();
+        const books = loadWorldBooks();
+        const resolved = resolveTargetWorldBook(books, args.id, args.name);
+        if ("error" in resolved) return resolved.error;
+
+        const target = resolved.book;
+        const hasNewName = typeof args.newName === "string" && args.newName.trim().length > 0;
+        const hasDescription = typeof args.description === "string";
+        const addRaw = Array.isArray(args.addEntries)
+            ? args.addEntries.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
+            : [];
+        const updateRaw = Array.isArray(args.updateEntries)
+            ? args.updateEntries.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)))
+            : [];
+        const removeUids = Array.isArray(args.removeEntryUids)
+            ? args.removeEntryUids.filter((u): u is string => typeof u === "string" && u.trim().length > 0).map((u) => u.trim())
+            : [];
+
+        if (!hasNewName && !hasDescription && addRaw.length === 0 && updateRaw.length === 0 && removeUids.length === 0) {
+            return "未提供任何要修改的字段（newName / description / addEntries / updateEntries / removeEntryUids 至少传一个）。";
+        }
+
+        let entries = [...target.entries];
+        const summary: string[] = [];
+        const warnings: string[] = [];
+
+        if (updateRaw.length > 0) {
+            let updatedCount = 0;
+            for (const patch of updateRaw) {
+                const uid = typeof patch.uid === "string" ? patch.uid.trim() : "";
+                if (!uid) {
+                    warnings.push("updateEntries 中有一项缺少 uid，已跳过");
+                    continue;
+                }
+                const entryIdx = entries.findIndex((e) => e.uid === uid);
+                if (entryIdx < 0) {
+                    warnings.push(`未找到 uid 为「${uid}」的条目`);
+                    continue;
+                }
+                entries[entryIdx] = applyWorldBookEntryPatch(entries[entryIdx], patch);
+                updatedCount += 1;
+            }
+            if (updatedCount > 0) summary.push(`修改了 ${updatedCount} 个条目`);
+        }
+
+        if (addRaw.length > 0) {
+            const added = addRaw.map((item, idx) => buildNewWorldBookEntry(item, idx));
+            entries = [...entries, ...added];
+            summary.push(`新增了 ${added.length} 个条目（uid：${added.map((e) => e.uid).join("、")}）`);
+        }
+
+        if (removeUids.length > 0) {
+            const removeSet = new Set(removeUids);
+            const before = entries.length;
+            entries = entries.filter((e) => !removeSet.has(e.uid));
+            const removedCount = before - entries.length;
+            if (removedCount > 0) summary.push(`删除了 ${removedCount} 个条目`);
+            const missing = removeUids.filter((uid) => !target.entries.some((e) => e.uid === uid));
+            if (missing.length > 0) warnings.push(`以下 uid 未找到：${missing.join("、")}`);
+        }
+
+        const updatedBook: WorldBookConfig = {
+            ...target,
+            name: hasNewName ? String(args.newName).trim() : target.name,
+            description: hasDescription ? String(args.description) : target.description,
+            entries,
+            updatedAt: Date.now(),
+        };
+        if (hasNewName) summary.unshift(`名称改为「${updatedBook.name}」`);
+        if (hasDescription) summary.push("更新了简介");
+
+        if (summary.length === 0) {
+            return `未完成有效修改：${warnings.join("；") || "无变更"}。`;
+        }
+
+        const nextBooks = [...books];
+        nextBooks[resolved.index] = updatedBook;
+        saveWorldBooks(nextBooks);
+
+        const warningText = warnings.length > 0 ? ` 注意：${warnings.join("；")}。` : "";
+        return `✓ 已更新世界书「${updatedBook.name}」（id: ${updatedBook.id}）：${summary.join("，")}；当前共 ${updatedBook.entries.length} 个条目。${warningText}`;
+    },
+};
+
 // ── 注册表与执行入口 ──────────────────────────────────
 
 // ── 反馈闭环工具 ──
@@ -1376,6 +1799,9 @@ const UNIFIED_BASE_TOOLS: QaTool[] = [
     contentToolByNative("compare_with_official"),
     contentToolByNative("read_contrib_diff"),
     contentToolByNative("submit_contribution"),
+    worldbookQueryTool,
+    worldbookCreateTool,
+    worldbookEditTool,
     diagnoseTool,
     feedbackTool,
 ];

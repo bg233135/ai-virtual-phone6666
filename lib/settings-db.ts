@@ -38,6 +38,7 @@ let _worldBooks: WorldBookConfig[] | null = null;
 let _regexes: RegexConfig[] | null = null;
 let _hydrated = false;
 let _presetsWriteQueue: Promise<void> = Promise.resolve();
+let _worldBooksWriteQueue: Promise<void> = Promise.resolve();
 
 function safeParse<T>(raw: string | null): T[] {
     try { return raw ? JSON.parse(raw) : []; } catch { return []; }
@@ -189,17 +190,53 @@ export async function writePresetsCacheAsync(presets: PresetConfig[]): Promise<v
     }
 }
 
-export function writeWorldBooksCache(books: WorldBookConfig[]): void {
-    _worldBooks = books;
-    if (!_hydrated && typeof window !== "undefined") {
-        console.warn("[SettingsDB] writeWorldBooksCache before hydration; using additive write to avoid replacing existing worldBooks.");
-        settingsDb.worldBooks.bulkPut(books).catch(err => console.warn("[SettingsDB] additive save worldBooks failed:", err));
-        return;
+function enqueueWorldBooksPersist(
+    books: WorldBookConfig[],
+    additive: boolean
+): Promise<void> {
+    const snapshot = structuredClone(books);
+
+    const task = _worldBooksWriteQueue.then(async () => {
+        if (additive) {
+            await settingsDb.worldBooks.bulkPut(snapshot);
+            return;
+        }
+
+        await settingsDb.transaction(
+            "rw",
+            settingsDb.worldBooks,
+            async () => {
+                await settingsDb.worldBooks.clear();
+                await settingsDb.worldBooks.bulkPut(snapshot);
+            }
+        );
+    });
+
+    _worldBooksWriteQueue = task.catch(err => {
+        console.warn("[SettingsDB] save worldBooks failed:", err);
+    });
+
+    return task;
+}
+
+export function writeWorldBooksCache(
+    books: WorldBookConfig[]
+): void {
+    const snapshot = structuredClone(books);
+    _worldBooks = snapshot;
+    void enqueueWorldBooksPersist(snapshot, !_hydrated);
+}
+
+export async function writeWorldBooksCacheAsync(
+    books: WorldBookConfig[]
+): Promise<void> {
+    if (!_hydrated) {
+        throw new Error("Settings database is not hydrated");
     }
-    settingsDb.transaction("rw", settingsDb.worldBooks, async () => {
-        await settingsDb.worldBooks.clear();
-        await settingsDb.worldBooks.bulkPut(books);
-    }).catch(err => console.warn("[SettingsDB] save worldBooks failed:", err));
+
+    const snapshot = structuredClone(books);
+    _worldBooks = snapshot;
+    await enqueueWorldBooksPersist(snapshot, false);
 }
 
 export function writeRegexesCache(regexes: RegexConfig[]): void {
